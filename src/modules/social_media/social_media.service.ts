@@ -22,6 +22,11 @@ import type { SupportedPlatform, TelegramConnectInput } from "./social_media.dto
 import { is_platform_allowed_for_user } from "../../shared/platform_access";
 import { verify_telegram_bot } from "../../services/social/telegram_upload.service";
 import { query_creator_info } from "../../services/social/tiktok_upload.service";
+import {
+    purge_youtube_account,
+    purge_youtube_data_for_user,
+    is_google_grant_revoked,
+} from "../../services/social/youtube_data_purge";
 
 // ── OAuth helpers ──────────────────────────────────────────────────────
 
@@ -952,6 +957,11 @@ export async function refresh_token(req: FastifyRequest) {
         return success("Token refreshed", account_dto(account));
     } catch (err: any) {
         slog(`${platform}_refresh_failed`, { user_id, account_id: account.id, error: err?.message });
+        if (platform === "youtube" && is_google_grant_revoked(err)) {
+            // User revoked us at Google — the grant is gone, so delete the data.
+            await purge_youtube_account(account, "grant_revoked");
+            return error(HttpStatus.BAD_REQUEST, "YouTube access was revoked. Please reconnect your channel.");
+        }
         await account.update({ status: "expired" } as any);
         return error(HttpStatus.BAD_REQUEST, `Refresh failed: ${err?.message ?? "unknown"}`);
     }
@@ -964,6 +974,20 @@ export async function disconnect_platform(req: FastifyRequest) {
     if (!user_id) return error(HttpStatus.UNAUTHORIZED, "Not authenticated");
     const { platform } = req.params as { platform: SupportedPlatform };
 
+    // YouTube API policy: all Google/YouTube data must be gone within 7 days
+    // of in-app revocation. We do it immediately: revoke at Google, scrub
+    // upload history, hard-delete the account rows (incl. soft-deleted).
+    if (platform === "youtube") {
+        try {
+            const r = await purge_youtube_data_for_user(user_id, "user_disconnect");
+            slog("disconnect_done", { user_id, platform, removed: r.accounts });
+            return success(`${platform} disconnected`, { platform, removed: r.accounts });
+        } catch (err: any) {
+            slog("disconnect_error", { user_id, platform, error: err?.message });
+            return error(HttpStatus.INTERNAL_SERVER_ERROR, "Failed to disconnect YouTube. Please try again.");
+        }
+    }
+
     const rows = await SocialAccount.findAll({ where: { user_id, platform } as any });
     if (rows.length === 0) {
         return success("Nothing to disconnect", { platform, removed: 0 });
@@ -971,24 +995,8 @@ export async function disconnect_platform(req: FastifyRequest) {
     let removed = 0;
     for (const r of rows) {
         try {
-            // Privacy policy promises tokens are deleted on disconnect, but
-            // destroy() is a paranoid soft-delete that keeps the row. So
-            // revoke the grant at Google (best effort) and wipe the tokens
-            // before soft-deleting.
-            if (platform === "youtube") {
-                const token = r.refresh_token ?? r.access_token;
-                if (token) {
-                    try {
-                        await axios.post(
-                            "https://oauth2.googleapis.com/revoke",
-                            new URLSearchParams({ token }).toString(),
-                            { headers: { "Content-Type": "application/x-www-form-urlencoded" }, timeout: 10_000 },
-                        );
-                    } catch (err: any) {
-                        slog("youtube_revoke_failed", { account_id: r.id, status: err?.response?.status, error: err?.message });
-                    }
-                }
-            }
+            // destroy() is a paranoid soft-delete that keeps the row, so
+            // wipe the tokens first — the privacy policy says they're deleted.
             await r.update({ access_token: null, refresh_token: null, expires_at: null } as any);
             await r.destroy();   // paranoid soft-delete
             removed += 1;

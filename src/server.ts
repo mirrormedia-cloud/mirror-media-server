@@ -7,6 +7,7 @@ import { closeDb } from "./db";
 // status state machine.
 import { start_auto_publish_cron, stop_auto_publish_cron } from "./services/social/auto_publish_cron";
 import { start_youtube_copyright_sweep, stop_youtube_copyright_sweep } from "./services/social/youtube_copyright_sweep";
+import { start_youtube_data_purge, stop_youtube_data_purge } from "./services/social/youtube_data_purge";
 import { start_token_refresh_cron, stop_token_refresh_cron } from "./services/social/token_refresh_cron";
 import { start_reminder_worker, stop_reminder_worker } from "./cron/reminder-worker";
 import { start_health_ping_worker, stop_health_ping_worker } from "./cron/health-ping-worker";
@@ -34,6 +35,9 @@ async function startServer() {
     // Background: every 5 minutes, check uploaded YouTube videos for
     // copyright / Content-ID rejections and auto-delete any flagged ones.
     start_youtube_copyright_sweep();
+    // Background: hourly, hard-delete YouTube data for disconnected accounts
+    // (YouTube API policy: within 7 days of revocation).
+    start_youtube_data_purge();
     // Background: every minute, proactively refresh social tokens that
     // are within 5 min of expiry so the UI never sees a stale "expired"
     // card (and uploads never hit a 401 mid-stream).
@@ -67,6 +71,7 @@ async function shutdown(signal: string) {
   console.log(`\n🛑 ${signal} received — shutting down…`);
   try { stop_auto_publish_cron(); } catch { /* noop */ }
   try { stop_youtube_copyright_sweep(); } catch { /* noop */ }
+  try { stop_youtube_data_purge(); } catch { /* noop */ }
   try { stop_token_refresh_cron(); } catch { /* noop */ }
   try { stop_reminder_worker(); } catch { /* noop */ }
   try { stop_health_ping_worker(); } catch { /* noop */ }

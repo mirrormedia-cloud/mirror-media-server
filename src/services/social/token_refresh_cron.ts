@@ -20,6 +20,7 @@
 import { Op } from "sequelize";
 import { SocialAccount } from "../../db/models";
 import { refresh_account_token } from "../../modules/social_media/social_media.service";
+import { purge_youtube_account, is_google_grant_revoked } from "./youtube_data_purge";
 import { sendPushToUser } from "../notification/firebase-notification.service";
 import { register, run } from "../../cron/registry";
 
@@ -121,7 +122,13 @@ async function refresh_due_tokens(): Promise<{ refreshed: number; failed: number
                 error: err?.message ?? String(err),
             });
             try {
-                await account.update({ status: "expired" } as any);
+                if (account.platform === "youtube" && is_google_grant_revoked(err)) {
+                    // User revoked us at Google (or the grant died) — YouTube
+                    // API policy says delete the data, not just flag it.
+                    await purge_youtube_account(account, "grant_revoked");
+                } else {
+                    await account.update({ status: "expired" } as any);
+                }
             } catch { /* ignore secondary failure */ }
         }
     }
