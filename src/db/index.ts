@@ -63,6 +63,7 @@ export async function initDb() {
   try {
     await sequelize.authenticate();
     console.log("✅ Database connected successfully");
+    await migrateAutoPostPlatform();
     // Sync only new tables (createOnly = no alter on existing tables)
     await sequelize.sync({ alter: false, force: false });
     console.log("✅ Database synced successfully");
@@ -72,6 +73,37 @@ export async function initDb() {
     console.error("   message:", err?.message ?? err);
     console.error("   code   :", err?.parent?.code ?? err?.code ?? "—");
     process.exit(1);
+  }
+}
+
+/**
+ * Auto Post went from Facebook-only (one config per user) to per-platform
+ * (Facebook + YouTube). Must run BEFORE sequelize.sync(): sync() adds the
+ * model's missing indexes on existing tables, and the new ones reference
+ * the `platform` column. Idempotent; no-op on a fresh DB (tables absent).
+ */
+async function migrateAutoPostPlatform() {
+  const statements = [
+    `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "platform" VARCHAR(20) NOT NULL DEFAULT 'facebook'`,
+    `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "topic" VARCHAR(40)`,
+    `DROP INDEX IF EXISTS "auto_post_configs_user_uidx"`,
+    `ALTER TABLE IF EXISTS "auto_post_logs" ADD COLUMN IF NOT EXISTS "platform" VARCHAR(20) NOT NULL DEFAULT 'facebook'`,
+    `ALTER TABLE IF EXISTS "auto_post_logs" ADD COLUMN IF NOT EXISTS "title" VARCHAR(200)`,
+    `ALTER TABLE IF EXISTS "auto_post_logs" ADD COLUMN IF NOT EXISTS "topic" VARCHAR(40)`,
+    `ALTER TABLE IF EXISTS "auto_post_logs" ADD COLUMN IF NOT EXISTS "source_video_id" VARCHAR(32)`,
+    `ALTER TABLE IF EXISTS "auto_post_logs" ADD COLUMN IF NOT EXISTS "source_title" TEXT`,
+    `ALTER TABLE IF EXISTS "auto_post_logs" ADD COLUMN IF NOT EXISTS "source_channel" VARCHAR(200)`,
+    `ALTER TABLE IF EXISTS "auto_post_logs" ADD COLUMN IF NOT EXISTS "r2_key" TEXT`,
+    `ALTER TABLE IF EXISTS "auto_post_logs" ADD COLUMN IF NOT EXISTS "tags" JSONB`,
+    `ALTER TABLE IF EXISTS "auto_post_logs" ADD COLUMN IF NOT EXISTS "download_requested_at" TIMESTAMP WITH TIME ZONE`,
+    `DROP INDEX IF EXISTS "auto_post_logs_user_slot_uidx"`,
+  ];
+  for (const sql of statements) {
+    try {
+      await sequelize.query(sql);
+    } catch (err: any) {
+      console.log(`   skip auto-post migration (${sql.slice(0, 60)}…): ${err?.message ?? "?"}`);
+    }
   }
 }
 

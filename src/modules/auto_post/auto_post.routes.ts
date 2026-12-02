@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from "fastify";
 import { HttpStatus } from "../../shared/http/status";
 import { serverError } from "../../shared/http/response";
-import { get_auto_post, save_auto_post, preview_auto_post, post_now_auto_post } from "./auto_post.service";
+import { get_auto_post, save_auto_post, preview_auto_post, post_now_auto_post, youtube_download_callback } from "./auto_post.service";
 
 const wrap = (fn: (req: FastifyRequest) => Promise<any>, label: string) =>
     async (req: FastifyRequest, res: FastifyReply) => {
@@ -20,4 +20,9 @@ export const autoPostRoutes: FastifyPluginAsync = async (app) => {
     app.put("/", wrap(save_auto_post, "saveAutoPost"));
     app.post("/preview", wrap(preview_auto_post, "previewAutoPost"));
     app.post("/post-now", wrap(post_now_auto_post, "postNowAutoPost"));
+};
+
+/** PUBLIC (no JWT) — external downloader callback; auth via x-callback-secret. */
+export const autoPostPublicRoutes: FastifyPluginAsync = async (app) => {
+    app.post("/youtube/download-callback", wrap(youtube_download_callback, "youtubeDownloadCallback"));
 };

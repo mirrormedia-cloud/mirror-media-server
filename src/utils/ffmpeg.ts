@@ -41,7 +41,7 @@ function acquire_ffmpeg_slot(): Promise<() => void> {
  *
  * If neither works the spawn throws ENOENT and we surface a `FfmpegMissingError`.
  */
-function resolve_ffmpeg_bin(): string {
+export function resolve_ffmpeg_bin(): string {
     const configured = (config.ffmpeg?.path || "").trim();
     if (!configured) {
         // Try ffmpeg-static (bundled binary — works on Render/Docker without system ffmpeg).

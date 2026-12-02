@@ -156,6 +156,32 @@ Return ONLY JSON:
     throw new Error(`AI thought generation failed: ${last_err?.message ?? "unknown error"}`);
 }
 
+/**
+ * Run a JSON-returning prompt through the Gemini fallback chain. Shared
+ * with the YouTube auto-post metadata writer.
+ */
+export async function gemini_json(prompt: string, temperature = 0.9): Promise<any> {
+    if (!process.env.GEMINI_API_KEY) throw new Error("GEMINI_API_KEY is not configured");
+    const genai = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+    let last_err: any = null;
+    for (const model_name of MODEL_FALLBACK_CHAIN) {
+        try {
+            const model = genai.getGenerativeModel({
+                model: model_name,
+                generationConfig: { temperature, maxOutputTokens: 2048, responseMimeType: "application/json" },
+            });
+            const res = await model.generateContent(prompt);
+            const parsed = parse_json(res.response.text());
+            if (!parsed) throw new Error("Gemini returned no JSON");
+            return parsed;
+        } catch (err: any) {
+            last_err = err;
+            dlog("gemini_json_failed", { model: model_name, status: err?.status, error: err?.message });
+        }
+    }
+    throw new Error(`AI generation failed: ${last_err?.message ?? "unknown error"}`);
+}
+
 export async function post_text_to_facebook(account: SocialAccount, message: string): Promise<{ post_id: string; raw: any }> {
     if (account.platform !== "facebook") throw new Error("Selected account is not a Facebook Page");
     if (!account.page_id || !account.access_token) {

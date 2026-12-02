@@ -1,5 +1,13 @@
 /**
- * Auto Post settings — one row per user.
+ * Auto Post settings — one row per (user, platform).
+ *
+ * platform = "facebook": the `auto-post-facebook` cron generates an AI
+ * "thought" (text only) and posts it to the linked Facebook Page.
+ *
+ * platform = "youtube": at each slot the cron searches YouTube for a
+ * trending Creative-Commons video in the chosen `topic`, downloads it,
+ * writes AI title/description/tags (+ CC BY credit) and uploads it to the
+ * linked channel.
  *
  * When `enabled` is true the `auto-post-facebook` cron generates an AI
  * "thought" (text + emoji + hashtags, no media) at each configured slot
@@ -20,13 +28,14 @@ import { Table, Column, Model, DataType, ForeignKey, BelongsTo } from "sequelize
 import { User } from "../auth/user";
 
 export type AutoPostFrequency = "every_day" | "every_week" | "every_month";
+export type AutoPostPlatform = "facebook" | "youtube";
 
 @Table({
     tableName: "auto_post_configs",
     timestamps: true,
     paranoid: false,
     indexes: [
-        { name: "auto_post_configs_user_uidx", unique: true, fields: ["user_id"] },
+        { name: "auto_post_configs_user_platform_uidx", unique: true, fields: ["user_id", "platform"] },
         { name: "auto_post_configs_enabled_idx", fields: ["enabled"] },
     ],
 })
@@ -41,10 +50,17 @@ export class AutoPostConfig extends Model<AutoPostConfig> {
     @BelongsTo(() => User)
     user: User | undefined;
 
+    @Column({ type: DataType.STRING(20), allowNull: false, defaultValue: "facebook" })
+    platform: AutoPostPlatform | undefined;
+
     @Column({ type: DataType.BOOLEAN, allowNull: false, defaultValue: false })
     enabled: boolean | undefined;
 
-    /** Target Facebook Page (SocialAccount.id). Null = first connected FB page. */
+    /** YouTube only — id from YT_AUTO_POST_TOPICS (e.g. "funny_animals"). */
+    @Column({ type: DataType.STRING(40), allowNull: true })
+    topic: string | null | undefined;
+
+    /** Target account (SocialAccount.id) for `platform`. Null = first connected one. */
     @Column({ type: DataType.UUID, allowNull: true })
     social_account_id: string | null | undefined;
 

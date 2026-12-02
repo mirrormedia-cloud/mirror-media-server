@@ -1,7 +1,11 @@
 /**
- * Auto Post cron — every minute, for each enabled AutoPostConfig, find
+ * Auto Post crons — every minute, for each enabled AutoPostConfig, find
  * slots (date × post_time in the user's timezone) that are due and fire
- * them: generate an AI thought → post text to the Facebook Page.
+ * them. One registered cron per platform so a slow YouTube run (download +
+ * upload, minutes) never blocks Facebook slots:
+ *   auto-post-facebook  AI thought → text post on the Facebook Page.
+ *   auto-post-youtube   viral Creative-Commons video in the chosen topic →
+ *                       download → AI metadata → upload to the channel.
  *
  * A slot is due when:
  *   - its date matches the frequency (every day / chosen weekdays /
@@ -16,11 +20,24 @@
 
 import moment from "moment-timezone";
 import { AutoPostConfig } from "../../db/models";
-import { run_auto_post } from "../../modules/auto_post/auto_post.service";
-import { sendPushToUser } from "../notification/firebase-notification.service";
+import type { AutoPostPlatform } from "../../db/models/social/auto_post_config";
+import { run_auto_post, notify_auto_post_failed, expire_stale_youtube_jobs } from "../../modules/auto_post/auto_post.service";
 import { register, run } from "../../cron/registry";
 
-const CRON_ID = "auto-post-facebook";
+const CRONS: { id: string; platform: AutoPostPlatform; label: string; description: string }[] = [
+    {
+        id: "auto-post-facebook",
+        platform: "facebook",
+        label: "Facebook Auto Post",
+        description: "Generates an AI thought (text + emoji + hashtags) and posts it to the linked Facebook Page at each user's configured Auto Post times.",
+    },
+    {
+        id: "auto-post-youtube",
+        platform: "youtube",
+        label: "YouTube Auto Post",
+        description: "Finds a viral Creative-Commons video in the user's chosen topic, downloads it, writes AI title/description (with CC BY credit) and uploads it to the linked YouTube channel at each configured time.",
+    },
+];
 const TICK_INTERVAL_MS = 60 * 1000;
 const GRACE_MS = 15 * 60 * 1000;
 
@@ -64,54 +81,61 @@ export function due_slots(cfg: AutoPostConfig, now_ms: number = Date.now()): str
     return out;
 }
 
-async function auto_post_tick(): Promise<string> {
-    const configs = await AutoPostConfig.findAll({ where: { enabled: true } as any });
-    let posted = 0, failed = 0, skipped = 0;
+async function auto_post_tick(platform: AutoPostPlatform): Promise<string> {
+    const expired = platform === "youtube" ? await expire_stale_youtube_jobs() : 0;
+    const configs = await AutoPostConfig.findAll({ where: { enabled: true, platform } as any });
+    let posted = 0, queued = 0, failed = 0, skipped = 0;
 
     for (const cfg of configs) {
         for (const slot_key of due_slots(cfg)) {
-            const log = await run_auto_post(cfg.user_id!, slot_key, cfg.social_account_id);
+            const log = await run_auto_post({
+                user_id: cfg.user_id!,
+                platform,
+                slot_key,
+                social_account_id: cfg.social_account_id,
+                topic: cfg.topic,
+            });
             if (!log) { skipped += 1; continue; }
             if (log.status === "posted") {
                 posted += 1;
-                clog("posted", { user_id: cfg.user_id, slot_key, post_id: log.platform_post_id });
+                clog("posted", { platform, user_id: cfg.user_id, slot_key, post_id: log.platform_post_id });
+            } else if (log.status === "downloading") {
+                // External downloader will call back with the R2 key.
+                queued += 1;
+                clog("download_queued", { platform, user_id: cfg.user_id, slot_key, log_id: log.id, source: log.source_video_id });
             } else {
                 failed += 1;
-                clog("failed", { user_id: cfg.user_id, slot_key, error: log.error_message });
-                try {
-                    await sendPushToUser({
-                        user_id: cfg.user_id!,
-                        title: "Auto Post Failed",
-                        body: `Facebook auto post (${slot_key}) failed: ${(log.error_message ?? "unknown error").slice(0, 160)}`,
-                        type: "error",
-                        module: "auto_post",
-                        event_type: "auto_post_failed",
-                        related_id: log.id,
-                        redirect_url: "/dashboard/auto-post",
-                    });
-                } catch (e) { console.log("Error:- auto post push", e); }
+                clog("failed", { platform, user_id: cfg.user_id, slot_key, error: log.error_message });
+                await notify_auto_post_failed(log);
             }
         }
     }
-    return `configs=${configs.length} posted=${posted} failed=${failed} skipped=${skipped}`;
+    return `configs=${configs.length} posted=${posted} queued=${queued} failed=${failed} skipped=${skipped}${expired ? ` expired=${expired}` : ""}`;
 }
 
 let _interval: NodeJS.Timeout | null = null;
 
 export function start_auto_post_cron(): void {
     if (_interval) return;
-    register({
-        id: CRON_ID,
-        label: "Facebook Auto Post",
-        description: "Generates an AI thought (text + emoji + hashtags) and posts it to the linked Facebook Page at each user's configured Auto Post times.",
-        interval_ms: TICK_INTERVAL_MS,
-    }, auto_post_tick);
+    for (const c of CRONS) {
+        register({
+            id: c.id,
+            label: c.label,
+            description: c.description,
+            interval_ms: TICK_INTERVAL_MS,
+        }, () => auto_post_tick(c.platform));
+    }
 
+    // Fire each platform independently — `run` refuses overlapping runs of
+    // the same id, so a long YouTube upload just skips YouTube ticks (the
+    // 15-min grace window catches the slot up) without touching Facebook.
     const tick = async () => {
-        const r = await run(CRON_ID);
-        if (!r.ok && !/connection manager was closed|Already running/i.test(r.summary)) {
-            clog("tick_error", { error: r.summary });
-        }
+        await Promise.all(CRONS.map(async c => {
+            const r = await run(c.id);
+            if (!r.ok && !/connection manager was closed|Already running/i.test(r.summary)) {
+                clog("tick_error", { cron: c.id, error: r.summary });
+            }
+        }));
     };
     setTimeout(() => { void tick(); }, 8000);
     _interval = setInterval(() => { void tick(); }, TICK_INTERVAL_MS);

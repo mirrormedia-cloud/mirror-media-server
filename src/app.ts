@@ -40,7 +40,7 @@ import { notificationRoutes, notificationPublicRoutes } from "./modules/notifica
 import { cronsRoutes } from "./modules/crons/crons.routes";
 import { instagramWebhookPublicRoutes, instagramWebhookRoutes } from "./modules/instagram_webhook/routes";
 import { automationRoutes } from "./modules/automation/automation.routes";
-import { autoPostRoutes } from "./modules/auto_post/auto_post.routes";
+import { autoPostRoutes, autoPostPublicRoutes } from "./modules/auto_post/auto_post.routes";
 
 // auth middleware (used to wrap every /api/ott/* route below)
 import { authenticate } from "./shared/security/auth.middleware";
@@ -169,6 +169,9 @@ export async function buildApp() {
   // Public — Instagram webhook (Meta verification handshake + comment/DM events).
   // Meta hits these directly, no JWT possible.
   app.register(instagramWebhookPublicRoutes, { prefix: "/api/instagram" });
+  // Public — YouTube Auto Post downloader callback (R2 key in, publish out).
+  // Auth via `x-callback-secret` header (AUTO_POST_CALLBACK_SECRET).
+  app.register(autoPostPublicRoutes, { prefix: "/api/auto-post" });
   // Public — WhatsApp Cloud API webhook (verification handshake +
   // ongoing message callbacks). Meta hits these directly so they MUST
   // live outside the JWT scope.
