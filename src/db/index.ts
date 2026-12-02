@@ -86,6 +86,8 @@ async function migrateAutoPostPlatform() {
   const statements = [
     `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "platform" VARCHAR(20) NOT NULL DEFAULT 'facebook'`,
     `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "topic" VARCHAR(40)`,
+    `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "cookies_r2_key" TEXT`,
+    `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "cookies_meta" JSONB`,
     `DROP INDEX IF EXISTS "auto_post_configs_user_uidx"`,
     `ALTER TABLE IF EXISTS "auto_post_logs" ADD COLUMN IF NOT EXISTS "platform" VARCHAR(20) NOT NULL DEFAULT 'facebook'`,
     `ALTER TABLE IF EXISTS "auto_post_logs" ADD COLUMN IF NOT EXISTS "title" VARCHAR(200)`,

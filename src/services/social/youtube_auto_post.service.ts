@@ -252,7 +252,7 @@ export function is_external_downloader_enabled(): boolean {
 
 /** Ask the external downloader to fetch `video_id` into R2. Async — the
  *  result arrives later on our callback, matched by `job_id`. */
-export async function request_external_download(job_id: string, video_id: string): Promise<void> {
+export async function request_external_download(job_id: string, video_id: string, cookies_r2_key: string | null = null): Promise<void> {
     const url = (process.env.YT_DOWNLOADER_API_URL || "").trim();
     const callback_url = (process.env.AUTO_POST_CALLBACK_URL || "").trim();
     if (!url) throw new Error("YT_DOWNLOADER_API_URL is not configured");
@@ -264,6 +264,8 @@ export async function request_external_download(job_id: string, video_id: string
             video_id,
             url: `https://www.youtube.com/watch?v=${video_id}`,
             callback_url,
+            // R2 key of the user's uploaded cookies.txt (bot-check bypass).
+            ...(cookies_r2_key ? { cookies_r2_key } : {}),
         }, {
             timeout: 30_000,
             headers: api_key ? { "x-api-key": api_key } : {},

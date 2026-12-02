@@ -17,6 +17,7 @@ import {
 import { upload_video_to_youtube } from "../../services/social/youtube_upload.service";
 import { get_public_url, generate_read_signed_url } from "../../services/storage/r2_storage.service";
 import { sendPushToUser } from "../../services/notification/firebase-notification.service";
+import { cookies_dto, mark_youtube_cookies_expired } from "./yt_cookies.service";
 
 const FREQUENCIES: AutoPostFrequency[] = ["every_day", "every_week", "every_month"];
 const PLATFORMS: AutoPostPlatform[] = ["facebook", "youtube"];
@@ -55,6 +56,7 @@ function config_dto(c: AutoPostConfig) {
         timezone: c.timezone ?? "UTC",
         auto_generate: true,
         enabled_at: c.enabled_at ?? null,
+        cookies: c.platform === "youtube" ? cookies_dto(c) : null,
         updatedAt: (c as any).updatedAt,
     };
 }
@@ -194,7 +196,8 @@ async function run_youtube(log: AutoPostLog, user_id: string, account: SocialAcc
         const chosen = candidates[0]!;
         await record_source_and_metadata(log, chosen, topic);
         await log.update({ status: "downloading", download_requested_at: new Date() } as any);
-        await request_external_download(log.id, chosen.video_id);
+        const cfg = await AutoPostConfig.findOne({ where: { user_id, platform: "youtube" } as any, attributes: ["cookies_r2_key"] });
+        await request_external_download(log.id, chosen.video_id, cfg?.cookies_r2_key ?? null);
         return;
     }
 
@@ -380,7 +383,13 @@ export async function youtube_download_callback(req: FastifyRequest) {
     }
 
     if (failed || !r2_key) {
-        await fail_log(log, `Download failed: ${String(body.error ?? body.error_message ?? "no r2_key returned")}`);
+        const reason = String(body.error ?? body.error_message ?? "no r2_key returned");
+        // Downloader says YouTube rejected the cookies we sent → flag them so
+        // the UI asks for a fresh file.
+        if (/cookies were sent but rejected/i.test(reason)) {
+            await mark_youtube_cookies_expired(log.user_id!, "YouTube rejected the cookies (expired or signed out)");
+        }
+        await fail_log(log, `Download failed: ${reason}`);
         return success("Marked as failed", { job_id, status: "failed" });
     }
 

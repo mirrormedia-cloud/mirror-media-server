@@ -60,6 +60,18 @@ export class AutoPostConfig extends Model<AutoPostConfig> {
     @Column({ type: DataType.STRING(40), allowNull: true })
     topic: string | null | undefined;
 
+    /** YT only — R2 key of the uploaded cookies.txt the downloader uses to
+     *  pass YouTube's bot check. Random, unguessable path; never sent to
+     *  the client. */
+    @Column({ type: DataType.TEXT, allowNull: true })
+    cookies_r2_key: string | null | undefined;
+
+    /** YT only — display info for the cookies file (no cookie values):
+     *  { file_name, uploaded_at, cookie_count, login_cookies[], expires_at,
+     *    status: "active" | "expired", expired_at, expired_reason }. */
+    @Column({ type: DataType.JSONB, allowNull: true })
+    cookies_meta: Record<string, any> | null | undefined;
+
     /** Target account (SocialAccount.id) for `platform`. Null = first connected one. */
     @Column({ type: DataType.UUID, allowNull: true })
     social_account_id: string | null | undefined;
