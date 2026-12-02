@@ -61,8 +61,28 @@ export const YT_AUTO_POST_TOPICS: YtAutoPostTopic[] = [
     { id: "relaxing", label: "Relaxing Nature & Ambience", emoji: "🌊", query: "relaxing nature sounds rain ocean", category_id: "10" },
 ];
 
-export function get_yt_topic(id: string | null | undefined): YtAutoPostTopic | null {
-    return YT_AUTO_POST_TOPICS.find(t => t.id === id) ?? null;
+/** YouTube upload categories offered for custom topics. */
+export const YT_CATEGORIES: { id: string; label: string }[] = [
+    { id: "22", label: "People & Blogs" },
+    { id: "24", label: "Entertainment" },
+    { id: "23", label: "Comedy" },
+    { id: "27", label: "Education" },
+    { id: "28", label: "Science & Technology" },
+    { id: "26", label: "Howto & Style" },
+    { id: "15", label: "Pets & Animals" },
+    { id: "17", label: "Sports" },
+    { id: "19", label: "Travel & Events" },
+    { id: "2", label: "Autos & Vehicles" },
+    { id: "10", label: "Music" },
+    { id: "20", label: "Gaming" },
+    { id: "1", label: "Film & Animation" },
+    { id: "25", label: "News & Politics" },
+];
+
+/** Built-in topic by id, or one of the user's `custom` topics. */
+export function get_yt_topic(id: string | null | undefined, custom: YtAutoPostTopic[] = []): YtAutoPostTopic | null {
+    if (!id) return null;
+    return YT_AUTO_POST_TOPICS.find(t => t.id === id) ?? custom.find(t => t.id === id) ?? null;
 }
 
 export interface CcVideoCandidate {
@@ -78,6 +98,8 @@ export interface CcVideoCandidate {
     views_per_hour: number;
     thumbnail_url: string | null;
     url: string;
+    /** From videos.list status.license: "creativeCommon" | "youtube". */
+    license: string;
 }
 
 export interface YtGeneratedMetadata {
@@ -102,15 +124,19 @@ function parse_duration(iso: string | null | undefined): number {
 }
 
 /**
- * Creative-Commons videos in `topic`, best (highest views/hour) first.
- * Excludes `exclude_ids` (already re-posted) and the target channel's own
- * uploads.
+ * Viral videos in `topic`, best (highest views/hour) first. With
+ * `cc_only` (default) only Creative-Commons videos are returned (search
+ * filter + licence re-verified per video); otherwise any licence.
+ * Excludes `exclude_ids` (already posted / in flight) and the target
+ * channel's own uploads.
  */
 export async function find_viral_cc_videos(
     account: SocialAccount,
     topic: YtAutoPostTopic,
     exclude_ids: Set<string> = new Set(),
+    opts: { cc_only?: boolean } = {},
 ): Promise<CcVideoCandidate[]> {
+    const cc_only = opts.cc_only !== false;
     const youtube = build_youtube_client(account);
     const own_channel = account.channel_id ?? null;
 
@@ -119,7 +145,7 @@ export async function find_viral_cc_videos(
             part: ["snippet"],
             q: topic.query,
             type: ["video"],
-            videoLicense: "creativeCommon",
+            ...(cc_only ? { videoLicense: "creativeCommon" } : {}),
             videoDuration: "short",
             order: "viewCount",
             safeSearch: "moderate",
@@ -147,7 +173,9 @@ export async function find_viral_cc_videos(
         const now = Date.now();
         const out: CcVideoCandidate[] = [];
         for (const v of details.data.items ?? []) {
-            if (!v.id || v.status?.license !== "creativeCommon") continue;
+            if (!v.id) continue;
+            if (cc_only && v.status?.license !== "creativeCommon") continue;
+            if (exclude_ids.has(v.id)) continue;
             if (v.snippet?.liveBroadcastContent && v.snippet.liveBroadcastContent !== "none") continue;
             if (own_channel && v.snippet?.channelId === own_channel) continue;
             if (v.contentDetails?.contentRating?.ytRating === "ytAgeRestricted") continue;
@@ -170,6 +198,7 @@ export async function find_viral_cc_videos(
                 views_per_hour: Math.round(views / hours),
                 thumbnail_url: thumbs.high?.url ?? thumbs.medium?.url ?? thumbs.default?.url ?? null,
                 url: `https://www.youtube.com/watch?v=${v.id}`,
+                license: v.status?.license ?? "youtube",
             });
         }
         if (out.length) {
@@ -295,12 +324,18 @@ function clean_tags(raw: unknown, extra: string[]): string[] {
 }
 
 function credit_block(c: CcVideoCandidate): string {
-    return [
+    const lines = [
         "───────────────",
         `🎥 Original video: "${c.title}" by ${c.channel_title}`,
         `🔗 ${c.url}`,
-        "📜 Licensed under Creative Commons Attribution (CC BY 3.0) — https://creativecommons.org/licenses/by/3.0/",
-    ].join("\n");
+    ];
+    // Only claim a licence the source actually has.
+    if (c.license === "creativeCommon") {
+        lines.push("📜 Licensed under Creative Commons Attribution (CC BY 3.0) — https://creativecommons.org/licenses/by/3.0/");
+    } else {
+        lines.push("📜 All rights belong to the original creator.");
+    }
+    return lines.join("\n");
 }
 
 /** AI title/description/tags for the re-upload, with mandatory CC credit. */
@@ -316,7 +351,7 @@ export async function generate_youtube_metadata(
 
     try {
         const prompt = `You write metadata for a YouTube ${is_short ? "Short" : "video"} in the niche "${topic.label}".
-We are re-uploading a Creative-Commons video. Original title: "${c.title}"
+We are re-uploading ${c.license === "creativeCommon" ? "a Creative-Commons" : "another creator's"} video (credited). Original title: "${c.title}"
 Original description (may be empty/noisy): "${c.description.replace(/\s+/g, " ").slice(0, 600)}"
 
 Write fresh, click-worthy metadata in simple English:

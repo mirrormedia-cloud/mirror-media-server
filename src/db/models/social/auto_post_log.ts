@@ -70,6 +70,10 @@ export class AutoPostLog extends Model<AutoPostLog> {
     @Column({ type: DataType.STRING(200), allowNull: true })
     source_channel: string | null | undefined;
 
+    /** YT only — source licence from the API: "creativeCommon" | "youtube". */
+    @Column({ type: DataType.STRING(20), allowNull: true })
+    source_license: string | null | undefined;
+
     /** YT only — R2 object key of the downloaded source video (from the
      *  external downloader callback). */
     @Column({ type: DataType.TEXT, allowNull: true })

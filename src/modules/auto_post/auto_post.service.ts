@@ -10,7 +10,7 @@ import { HttpStatus } from "../../shared/http/status";
 import { is_platform_allowed_for_user } from "../../shared/platform_access";
 import { generate_thought_post, post_text_to_facebook } from "../../services/social/auto_post_generator.service";
 import {
-    YT_AUTO_POST_TOPICS, get_yt_topic, find_viral_cc_videos, pick_order,
+    YT_AUTO_POST_TOPICS, YT_CATEGORIES, get_yt_topic, find_viral_cc_videos, pick_order, YtAutoPostTopic,
     download_youtube_video, generate_youtube_metadata, CcVideoCandidate,
     is_external_downloader_enabled, request_external_download,
 } from "../../services/social/youtube_auto_post.service";
@@ -42,6 +42,26 @@ function parse_platform(raw: unknown): AutoPostPlatform | null {
     return PLATFORMS.includes(p) ? p : null;
 }
 
+/** YouTube topics for a config: `topics`, else legacy single `topic`. Only valid ids. */
+/** The user's custom topics stored on the YouTube config. */
+export function custom_list(c: Pick<AutoPostConfig, "custom_topics"> | null | undefined): YtAutoPostTopic[] {
+    return Array.isArray(c?.custom_topics) ? (c!.custom_topics as YtAutoPostTopic[]) : [];
+}
+
+/** Built-in + custom topics for the UI. */
+export function topic_catalog(c: Pick<AutoPostConfig, "custom_topics">) {
+    return [
+        ...YT_AUTO_POST_TOPICS.map(t => ({ id: t.id, label: t.label, emoji: t.emoji, custom: false as const })),
+        ...custom_list(c).map(t => ({ id: t.id, label: t.label, emoji: t.emoji, custom: true as const, query: t.query, category_id: t.category_id })),
+    ];
+}
+
+function effective_topics(c: Pick<AutoPostConfig, "topics" | "topic" | "custom_topics">): string[] {
+    const raw = c.topics?.length ? c.topics : c.topic ? [c.topic] : [];
+    const custom = custom_list(c);
+    return Array.from(new Set(raw)).filter(id => !!get_yt_topic(id, custom));
+}
+
 function config_dto(c: AutoPostConfig) {
     return {
         id: c.id,
@@ -49,6 +69,8 @@ function config_dto(c: AutoPostConfig) {
         enabled: !!c.enabled,
         social_account_id: c.social_account_id ?? null,
         topic: c.topic ?? null,
+        topics: effective_topics(c),
+        creative_commons_only: c.creative_commons_only !== false,
         frequency: c.frequency ?? "every_day",
         post_times: c.post_times ?? [],
         weekdays: c.weekdays ?? [],
@@ -79,6 +101,7 @@ function log_dto(l: AutoPostLog) {
         source_video_id: l.source_video_id ?? null,
         source_title: l.source_title ?? null,
         source_channel: l.source_channel ?? null,
+        source_license: l.source_license ?? null,
         source_url: l.source_video_id ? `https://www.youtube.com/watch?v=${l.source_video_id}` : null,
         r2_key: l.r2_key ?? null,
         status: l.status,
@@ -101,6 +124,7 @@ function candidate_dto(c: CcVideoCandidate) {
         views_per_hour: c.views_per_hour,
         thumbnail_url: c.thumbnail_url,
         url: c.url,
+        license: c.license,
     };
 }
 
@@ -137,6 +161,8 @@ async function get_or_create_config(user_id: string, platform: AutoPostPlatform)
         defaults: {
             user_id, platform, enabled: false, frequency: "every_day", post_times: ["10:00"], timezone: "UTC",
             topic: platform === "youtube" ? YT_AUTO_POST_TOPICS[0]!.id : null,
+            topics: platform === "youtube" ? [YT_AUTO_POST_TOPICS[0]!.id] : null,
+            creative_commons_only: true,
         } as any,
     });
     return row;
@@ -167,72 +193,130 @@ async function used_source_ids(user_id: string): Promise<Set<string>> {
     return new Set(used.map(u => u.source_video_id).filter((v): v is string => !!v));
 }
 
-async function record_source_and_metadata(log: AutoPostLog, chosen: CcVideoCandidate, topic: NonNullable<ReturnType<typeof get_yt_topic>>) {
-    const meta = await generate_youtube_metadata(chosen, topic);
+type YtTopic = NonNullable<ReturnType<typeof get_yt_topic>>;
+
+/**
+ * Topics in the order to try for the next slot: round-robin starting after
+ * the topic of the user's most recent YouTube post, so selected topics
+ * take turns. Later entries are fallbacks if a topic has nothing new.
+ */
+async function topic_rotation(user_id: string, topic_ids: string[], custom: YtAutoPostTopic[] = []): Promise<YtTopic[]> {
+    const topics = topic_ids.map(id => get_yt_topic(id, custom)).filter((t): t is YtTopic => !!t);
+    if (topics.length <= 1) return topics;
+    const last = await AutoPostLog.findOne({
+        where: {
+            user_id, platform: "youtube",
+            topic: { [Op.in]: topics.map(t => t.id) },
+            status: { [Op.in]: YT_USED_STATUSES },
+        } as any,
+        order: [["createdAt", "DESC"]],
+        attributes: ["topic"],
+    });
+    const start = last ? topics.findIndex(t => t.id === last.topic) + 1 : 0;
+    return topics.map((_, i) => topics[(start + i) % topics.length]!);
+}
+
+/**
+ * Atomically claim `c` for this log. The partial unique index
+ * (user_id, source_video_id) over posted/downloading/publishing makes a
+ * second claim of the same video fail even across concurrent runs.
+ */
+async function claim_source(log: AutoPostLog, c: CcVideoCandidate, topic: YtTopic): Promise<boolean> {
+    try {
+        await log.update({
+            topic: topic.id,
+            source_video_id: c.video_id,
+            source_title: c.title.slice(0, 2000),
+            source_channel: c.channel_title.slice(0, 200),
+            source_license: c.license,
+            status: "downloading",
+            download_requested_at: new Date(),
+        } as any);
+        return true;
+    } catch (err: any) {
+        if (err?.name === "SequelizeUniqueConstraintError") {
+            await log.reload();
+            return false;
+        }
+        throw err;
+    }
+}
+
+/** Undo a claim (download failed) so the video can be tried again later. */
+async function release_source(log: AutoPostLog) {
     await log.update({
-        source_video_id: chosen.video_id,
-        source_title: chosen.title.slice(0, 2000),
-        source_channel: chosen.channel_title.slice(0, 200),
-        title: meta.title,
-        content: meta.description,
-        tags: meta.tags,
+        status: "pending", source_video_id: null, source_title: null,
+        source_channel: null, source_license: null, download_requested_at: null,
     } as any);
+}
+
+async function save_metadata(log: AutoPostLog, c: CcVideoCandidate, topic: YtTopic) {
+    const meta = await generate_youtube_metadata(c, topic);
+    await log.update({ title: meta.title, content: meta.description, tags: meta.tags } as any);
     return meta;
 }
 
-async function run_youtube(log: AutoPostLog, user_id: string, account: SocialAccount, topic_id: string | null | undefined) {
-    const topic = get_yt_topic(topic_id);
-    if (!topic) throw new Error("Pick a topic for YouTube Auto Post");
-    await log.update({ topic: topic.id } as any);
+async function run_youtube(log: AutoPostLog, user_id: string, account: SocialAccount) {
+    const cfg = await AutoPostConfig.findOne({ where: { user_id, platform: "youtube" } as any });
+    if (!cfg) throw new Error("YouTube Auto Post is not configured");
+    const order = await topic_rotation(user_id, effective_topics(cfg), custom_list(cfg));
+    if (!order.length) throw new Error("Pick at least one topic for YouTube Auto Post");
+    const cc_only = cfg.creative_commons_only !== false;
+    const external = is_external_downloader_enabled();
 
-    // Never re-post (or double-queue) the same source video on this account.
+    // Never re-post (or double-queue) a source video for this user.
     const exclude = await used_source_ids(user_id);
-    const candidates = pick_order(await find_viral_cc_videos(account, topic, exclude));
-    if (!candidates.length) throw new Error(`No new Creative-Commons videos found for "${topic.label}"`);
-
-    // External downloader: hand off and finish asynchronously in
-    // `youtube_download_callback` once the R2 key arrives.
-    if (is_external_downloader_enabled()) {
-        const chosen = candidates[0]!;
-        await record_source_and_metadata(log, chosen, topic);
-        await log.update({ status: "downloading", download_requested_at: new Date() } as any);
-        const cfg = await AutoPostConfig.findOne({ where: { user_id, platform: "youtube" } as any, attributes: ["cookies_r2_key"] });
-        await request_external_download(log.id, chosen.video_id, cfg?.cookies_r2_key ?? null);
-        return;
-    }
-
-    let chosen: CcVideoCandidate | null = null;
-    let download: { file_path: string; dir: string } | null = null;
     const errors: string[] = [];
-    for (const c of candidates.slice(0, YT_MAX_DOWNLOAD_ATTEMPTS)) {
-        try {
-            download = await download_youtube_video(c.video_id);
-            chosen = c;
-            break;
-        } catch (err: any) {
-            errors.push(`${c.video_id}: ${err?.message ?? err}`);
-            // Binary missing — no point trying other videos.
-            if (/not installed/i.test(err?.message ?? "")) break;
+    const searched: string[] = [];
+
+    for (const topic of order) {
+        const candidates = pick_order(await find_viral_cc_videos(account, topic, exclude, { cc_only }));
+        searched.push(topic.label);
+        if (!candidates.length) continue;
+
+        for (const c of candidates.slice(0, external ? candidates.length : YT_MAX_DOWNLOAD_ATTEMPTS)) {
+            if (!(await claim_source(log, c, topic))) { exclude.add(c.video_id); continue; }
+
+            // External downloader: hand off; `youtube_download_callback`
+            // finishes once the R2 key arrives.
+            if (external) {
+                await save_metadata(log, c, topic);
+                await request_external_download(log.id, c.video_id, cfg.cookies_r2_key ?? null);
+                return;
+            }
+
+            // Local yt-dlp.
+            let download: { file_path: string; dir: string };
+            try {
+                download = await download_youtube_video(c.video_id);
+            } catch (err: any) {
+                errors.push(`${c.video_id}: ${err?.message ?? err}`);
+                await release_source(log);
+                if (/not installed/i.test(err?.message ?? "")) throw new Error(`Download failed — ${errors.join(" | ")}`.slice(0, 500));
+                continue;
+            }
+            try {
+                const meta = await save_metadata(log, c, topic);
+                const res = await upload_video_to_youtube({
+                    account,
+                    local_file_path: download.file_path,
+                    local_mime_type: "video/mp4",
+                    title: meta.title,
+                    description: meta.description,
+                    tags: meta.tags,
+                    privacy_status: "public",
+                    category_id: topic.category_id,
+                });
+                await log.update({ status: "posted", platform_post_id: res.video_id, posted_at: new Date(), error_message: null } as any);
+            } finally {
+                await fs.promises.rm(download.dir, { recursive: true, force: true }).catch(() => {});
+            }
+            return;
         }
     }
-    if (!chosen || !download) throw new Error(`Download failed — ${errors.join(" | ")}`.slice(0, 500));
 
-    try {
-        const meta = await record_source_and_metadata(log, chosen, topic);
-        const res = await upload_video_to_youtube({
-            account,
-            local_file_path: download.file_path,
-            local_mime_type: "video/mp4",
-            title: meta.title,
-            description: meta.description,
-            tags: meta.tags,
-            privacy_status: "public",
-            category_id: topic.category_id,
-        });
-        await log.update({ status: "posted", platform_post_id: res.video_id, posted_at: new Date(), error_message: null } as any);
-    } finally {
-        await fs.promises.rm(download.dir, { recursive: true, force: true }).catch(() => {});
-    }
+    if (errors.length) throw new Error(`Download failed — ${errors.join(" | ")}`.slice(0, 500));
+    throw new Error(`No new ${cc_only ? "Creative-Commons " : ""}videos found in: ${searched.join(", ")}`);
 }
 
 export interface RunAutoPostInput {
@@ -263,7 +347,7 @@ export async function run_auto_post(input: RunAutoPostInput) {
         if (!account) throw new Error(`No connected ${ACCOUNT_NOUN[platform]} — connect ${PLATFORM_LABEL[platform]} in Social Accounts`);
         await log.update({ social_account_id: account.id } as any);
 
-        if (platform === "youtube") await run_youtube(log, user_id, account, input.topic);
+        if (platform === "youtube") await run_youtube(log, user_id, account);
         else await run_facebook(log, user_id, account);
     } catch (err: any) {
         const msg = err?.errors?.[0]?.message ?? err?.message ?? String(err);
@@ -301,7 +385,8 @@ async function publish_youtube_from_r2(log_id: string) {
     try {
         const account = await resolve_account(log.user_id!, "youtube", log.social_account_id);
         if (!account) throw new Error("No connected YouTube channel — connect YouTube in Social Accounts");
-        const topic = get_yt_topic(log.topic);
+        const cfg = await AutoPostConfig.findOne({ where: { user_id: log.user_id, platform: "youtube" } as any, attributes: ["custom_topics"] });
+        const topic = get_yt_topic(log.topic, custom_list(cfg));
         const file_url = get_public_url(log.r2_key)
             ?? await generate_read_signed_url({ key: log.r2_key, expires_in: 6 * 60 * 60 });
         const res = await upload_video_to_youtube({
@@ -423,9 +508,8 @@ export async function get_auto_post(req: FastifyRequest) {
         config: config_dto(config),
         accounts: account_list,
         connected: accounts.length > 0,
-        topics: platform === "youtube"
-            ? YT_AUTO_POST_TOPICS.map(t => ({ id: t.id, label: t.label, emoji: t.emoji }))
-            : [],
+        topics: platform === "youtube" ? topic_catalog(config) : [],
+        categories: platform === "youtube" ? YT_CATEGORIES : [],
         // Back-compat for Facebook-only clients.
         facebook_accounts: platform === "facebook" ? account_list : [],
         facebook_connected: platform === "facebook" && accounts.length > 0,
@@ -438,6 +522,8 @@ interface SaveBody {
     enabled?: boolean;
     social_account_id?: string | null;
     topic?: string | null;
+    topics?: string[];
+    creative_commons_only?: boolean;
     frequency?: AutoPostFrequency;
     post_times?: string[];
     weekdays?: number[];
@@ -477,9 +563,19 @@ export async function save_auto_post(req: FastifyRequest) {
         if (!moment.tz.zone(body.timezone)) return error(HttpStatus.BAD_REQUEST, "Invalid timezone", "timezone");
         patch.timezone = body.timezone;
     }
-    if (body.topic !== undefined && platform === "youtube") {
-        if (body.topic && !get_yt_topic(body.topic)) return error(HttpStatus.BAD_REQUEST, "Unknown topic", "topic");
-        patch.topic = body.topic || null;
+    if (platform === "youtube") {
+        // `topics` (multi) wins; single `topic` kept for old clients.
+        const incoming = body.topics !== undefined
+            ? (Array.isArray(body.topics) ? body.topics : [])
+            : body.topic !== undefined ? (body.topic ? [body.topic] : []) : null;
+        if (incoming) {
+            const ids = Array.from(new Set(incoming.map(String)));
+            const bad = ids.filter(id => !get_yt_topic(id, custom_list(config)));
+            if (bad.length) return error(HttpStatus.BAD_REQUEST, `Unknown topic: ${bad.join(", ")}`, "topics");
+            patch.topics = ids;
+            patch.topic = ids[0] ?? null;
+        }
+        if (body.creative_commons_only !== undefined) patch.creative_commons_only = !!body.creative_commons_only;
     }
     if (body.social_account_id !== undefined) {
         if (body.social_account_id) {
@@ -492,7 +588,11 @@ export async function save_auto_post(req: FastifyRequest) {
     const next_frequency = patch.frequency ?? config.frequency;
     const next_weekdays: number[] = patch.weekdays ?? config.weekdays ?? [];
     const next_month_days: number[] = patch.month_days ?? config.month_days ?? [];
-    const next_topic = patch.topic !== undefined ? patch.topic : config.topic;
+    const next_topics = effective_topics({
+        topics: patch.topics !== undefined ? patch.topics : config.topics,
+        topic: patch.topic !== undefined ? patch.topic : config.topic,
+        custom_topics: config.custom_topics,
+    });
     const will_enable = body.enabled ?? config.enabled;
 
     if (will_enable) {
@@ -502,8 +602,8 @@ export async function save_auto_post(req: FastifyRequest) {
         if (next_frequency === "every_month" && next_month_days.length === 0) {
             return error(HttpStatus.BAD_REQUEST, "Pick at least one day of month", "month_days");
         }
-        if (platform === "youtube" && !get_yt_topic(next_topic)) {
-            return error(HttpStatus.BAD_REQUEST, "Pick a topic", "topic");
+        if (platform === "youtube" && !next_topics.length) {
+            return error(HttpStatus.BAD_REQUEST, "Pick at least one topic", "topics");
         }
     }
 
@@ -532,7 +632,7 @@ export async function save_auto_post(req: FastifyRequest) {
 export async function preview_auto_post(req: FastifyRequest) {
     const user_id = (req as any).userId;
     if (!user_id) return error(HttpStatus.UNAUTHORIZED, "Not authenticated");
-    const body = (req.body ?? {}) as { platform?: string; topic?: string };
+    const body = (req.body ?? {}) as { platform?: string; topic?: string; topics?: string[]; creative_commons_only?: boolean };
     const platform = parse_platform(body.platform);
     if (!platform) return error(HttpStatus.BAD_REQUEST, "Invalid platform", "platform");
 
@@ -546,14 +646,29 @@ export async function preview_auto_post(req: FastifyRequest) {
     }
 
     const config = await get_or_create_config(user_id, platform);
-    const topic = get_yt_topic(body.topic ?? config.topic);
-    if (!topic) return error(HttpStatus.BAD_REQUEST, "Pick a topic", "topic");
+    // Unsaved UI state may be passed in; else the saved settings.
+    const topic_ids = effective_topics({
+        topics: Array.isArray(body.topics) ? body.topics : body.topic ? [body.topic] : config.topics,
+        topic: config.topic,
+        custom_topics: config.custom_topics,
+    });
+    if (!topic_ids.length) return error(HttpStatus.BAD_REQUEST, "Pick at least one topic", "topics");
+    const cc_only = body.creative_commons_only ?? (config.creative_commons_only !== false);
     // search.list needs an authenticated client — use the user's channel.
     const account = await resolve_account(user_id, platform, config.social_account_id);
     if (!account) return error(HttpStatus.BAD_REQUEST, "Connect a YouTube channel first");
     try {
-        const candidates = await find_viral_cc_videos(account, topic, await used_source_ids(user_id));
-        if (!candidates.length) return error(HttpStatus.NOT_FOUND, `No new Creative-Commons videos found for "${topic.label}"`);
+        const exclude = await used_source_ids(user_id);
+        let topic: YtTopic | null = null;
+        let candidates: CcVideoCandidate[] = [];
+        // Same rotation the next real post would use.
+        for (const t of await topic_rotation(user_id, topic_ids, custom_list(config))) {
+            candidates = await find_viral_cc_videos(account, t, exclude, { cc_only });
+            if (candidates.length) { topic = t; break; }
+        }
+        if (!topic || !candidates.length) {
+            return error(HttpStatus.NOT_FOUND, `No new ${cc_only ? "Creative-Commons " : ""}videos found in the selected topics`);
+        }
         const chosen = pick_order(candidates)[0]!;
         const meta = await generate_youtube_metadata(chosen, topic);
         return success("Preview generated", {
@@ -582,7 +697,7 @@ export async function post_now_auto_post(req: FastifyRequest) {
     const config = await get_or_create_config(user_id, platform);
     const account = await resolve_account(user_id, platform, config.social_account_id);
     if (!account) return error(HttpStatus.BAD_REQUEST, `Connect a ${ACCOUNT_NOUN[platform]} first`);
-    if (platform === "youtube" && !get_yt_topic(config.topic)) return error(HttpStatus.BAD_REQUEST, "Pick and save a topic first");
+    if (platform === "youtube" && !effective_topics(config).length) return error(HttpStatus.BAD_REQUEST, "Pick and save at least one topic first");
 
     const log = await run_auto_post({
         user_id, platform, slot_key: `manual:${randomUUID()}`,
@@ -594,4 +709,102 @@ export async function post_now_auto_post(req: FastifyRequest) {
     }
     if (log.status !== "posted") return error(HttpStatus.BAD_GATEWAY, log.error_message ?? "Post failed", undefined, { log: log_dto(log) });
     return success(`Posted to ${PLATFORM_LABEL[platform]}`, log_dto(log));
+}
+
+// ── custom YouTube topics ────────────────────────────────────────────────
+
+const MAX_CUSTOM_TOPICS = 30;
+
+interface CustomTopicBody {
+    label?: string;
+    query?: string;
+    emoji?: string;
+    category_id?: string;
+}
+
+/** Validate + normalise a custom topic body. Returns an error string or the clean fields. */
+function clean_custom_topic(body: CustomTopicBody, existing?: YtAutoPostTopic) {
+    const label = String(body.label ?? existing?.label ?? "").replace(/\s+/g, " ").trim();
+    if (label.length < 2 || label.length > 40) return { error: "Topic name must be 2–40 characters", field: "label" } as const;
+    // Search phrase defaults to the name.
+    const query = String(body.query ?? existing?.query ?? label).replace(/\s+/g, " ").trim() || label;
+    if (query.length < 2 || query.length > 100) return { error: "Search phrase must be 2–100 characters", field: "query" } as const;
+    const emoji = String(body.emoji ?? existing?.emoji ?? "🏷️").trim().slice(0, 8) || "🏷️";
+    const category_id = String(body.category_id ?? existing?.category_id ?? "22");
+    if (!YT_CATEGORIES.some(c => c.id === category_id)) return { error: "Unknown category", field: "category_id" } as const;
+    return { value: { label, query, emoji, category_id } } as const;
+}
+
+async function youtube_config_for(req: FastifyRequest) {
+    const user_id = (req as any).userId;
+    if (!user_id) return null;
+    return get_or_create_config(user_id, "youtube");
+}
+
+function topics_response(config: AutoPostConfig, message: string, extra: Record<string, any> = {}) {
+    return success(message, { topics: topic_catalog(config), config: config_dto(config), ...extra });
+}
+
+/** POST /api/auto-post/youtube/topics — add a custom topic (auto-selected). */
+export async function add_custom_topic(req: FastifyRequest) {
+    const config = await youtube_config_for(req);
+    if (!config) return error(HttpStatus.UNAUTHORIZED, "Not authenticated");
+    const list = custom_list(config);
+    if (list.length >= MAX_CUSTOM_TOPICS) return error(HttpStatus.BAD_REQUEST, `You can add up to ${MAX_CUSTOM_TOPICS} custom topics`);
+
+    const parsed = clean_custom_topic((req.body ?? {}) as CustomTopicBody);
+    if ("error" in parsed) return error(HttpStatus.BAD_REQUEST, parsed.error!, parsed.field);
+    const all = [...YT_AUTO_POST_TOPICS, ...list];
+    if (all.some(t => t.label.toLowerCase() === parsed.value.label.toLowerCase())) {
+        return error(HttpStatus.CONFLICT, "A topic with this name already exists", "label");
+    }
+
+    const topic: YtAutoPostTopic = { id: `custom_${randomUUID().replace(/-/g, "").slice(0, 12)}`, ...parsed.value };
+    const selected = effective_topics(config);
+    await config.update({
+        custom_topics: [...list, topic],
+        // Select the new topic straight away.
+        topics: [...selected, topic.id],
+        topic: selected[0] ?? topic.id,
+    } as any);
+    return topics_response(config, "Topic added", { topic });
+}
+
+/** PUT /api/auto-post/youtube/topics/:id — edit a custom topic. */
+export async function update_custom_topic(req: FastifyRequest) {
+    const config = await youtube_config_for(req);
+    if (!config) return error(HttpStatus.UNAUTHORIZED, "Not authenticated");
+    const id = String((req.params as any)?.id ?? "");
+    const list = custom_list(config);
+    const existing = list.find(t => t.id === id);
+    if (!existing) return error(HttpStatus.NOT_FOUND, "Custom topic not found");
+
+    const parsed = clean_custom_topic((req.body ?? {}) as CustomTopicBody, existing);
+    if ("error" in parsed) return error(HttpStatus.BAD_REQUEST, parsed.error!, parsed.field);
+    const clash = [...YT_AUTO_POST_TOPICS, ...list].some(t => t.id !== id && t.label.toLowerCase() === parsed.value.label.toLowerCase());
+    if (clash) return error(HttpStatus.CONFLICT, "A topic with this name already exists", "label");
+
+    const updated: YtAutoPostTopic = { ...existing, ...parsed.value };
+    await config.update({ custom_topics: list.map(t => (t.id === id ? updated : t)) } as any);
+    return topics_response(config, "Topic updated", { topic: updated });
+}
+
+/** DELETE /api/auto-post/youtube/topics/:id — remove a custom topic (and deselect it). */
+export async function delete_custom_topic(req: FastifyRequest) {
+    const config = await youtube_config_for(req);
+    if (!config) return error(HttpStatus.UNAUTHORIZED, "Not authenticated");
+    const id = String((req.params as any)?.id ?? "");
+    const list = custom_list(config);
+    if (!list.some(t => t.id === id)) return error(HttpStatus.NOT_FOUND, "Custom topic not found");
+
+    const topics = effective_topics(config).filter(t => t !== id);
+    const patch: Record<string, any> = {
+        custom_topics: list.filter(t => t.id !== id),
+        topics,
+        topic: topics[0] ?? null,
+    };
+    // Can't stay ON with nothing to post about.
+    if (config.enabled && topics.length === 0) patch.enabled = false;
+    await config.update(patch);
+    return topics_response(config, patch.enabled === false ? "Topic deleted — Auto Post turned off (no topics left)" : "Topic deleted");
 }

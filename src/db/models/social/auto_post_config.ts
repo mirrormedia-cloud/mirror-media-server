@@ -60,6 +60,21 @@ export class AutoPostConfig extends Model<AutoPostConfig> {
     @Column({ type: DataType.STRING(40), allowNull: true })
     topic: string | null | undefined;
 
+    /** YT only — topic ids from YT_AUTO_POST_TOPICS; slots rotate through
+     *  them. `topic` above is legacy and mirrors topics[0]. */
+    @Column({ type: DataType.JSONB, allowNull: true })
+    topics: string[] | null | undefined;
+
+    /** YT only — user-defined topics, same shape as YT_AUTO_POST_TOPICS:
+     *  [{ id: "custom_<hex>", label, emoji, query, category_id }]. */
+    @Column({ type: DataType.JSONB, allowNull: true })
+    custom_topics: Array<{ id: string; label: string; emoji: string; query: string; category_id: string }> | null | undefined;
+
+    /** YT only — true: only Creative-Commons (CC BY) videos are used.
+     *  false: any licence (Content-ID / copyright-strike risk). */
+    @Column({ type: DataType.BOOLEAN, allowNull: false, defaultValue: true })
+    creative_commons_only: boolean | undefined;
+
     /** YT only — R2 key of the uploaded cookies.txt the downloader uses to
      *  pass YouTube's bot check. Random, unguessable path; never sent to
      *  the client. */

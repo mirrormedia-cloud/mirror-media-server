@@ -66,6 +66,7 @@ export async function initDb() {
     await migrateAutoPostPlatform();
     // Sync only new tables (createOnly = no alter on existing tables)
     await sequelize.sync({ alter: false, force: false });
+    await ensureAutoPostNoRepeatIndex();
     console.log("✅ Database synced successfully");
     await ensureDefaultUserAndBackfill();
   } catch (err: any) {
@@ -86,6 +87,11 @@ async function migrateAutoPostPlatform() {
   const statements = [
     `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "platform" VARCHAR(20) NOT NULL DEFAULT 'facebook'`,
     `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "topic" VARCHAR(40)`,
+    `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "topics" JSONB`,
+    `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "custom_topics" JSONB`,
+    `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "creative_commons_only" BOOLEAN NOT NULL DEFAULT TRUE`,
+    `UPDATE "auto_post_configs" SET "topics" = jsonb_build_array("topic") WHERE "topics" IS NULL AND "topic" IS NOT NULL`,
+    `ALTER TABLE IF EXISTS "auto_post_logs" ADD COLUMN IF NOT EXISTS "source_license" VARCHAR(20)`,
     `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "cookies_r2_key" TEXT`,
     `ALTER TABLE IF EXISTS "auto_post_configs" ADD COLUMN IF NOT EXISTS "cookies_meta" JSONB`,
     `DROP INDEX IF EXISTS "auto_post_configs_user_uidx"`,
@@ -106,6 +112,25 @@ async function migrateAutoPostPlatform() {
     } catch (err: any) {
       console.log(`   skip auto-post migration (${sql.slice(0, 60)}…): ${err?.message ?? "?"}`);
     }
+  }
+}
+
+/**
+ * Hard guarantee that one user never re-posts the same YouTube source video:
+ * a partial unique index over the "in use" statuses. Raw SQL after sync()
+ * (Sequelize can't add it safely to existing tables). If old duplicates
+ * exist it can't be created — the app-level check still applies.
+ */
+async function ensureAutoPostNoRepeatIndex() {
+  try {
+    await sequelize.query(
+      `CREATE UNIQUE INDEX IF NOT EXISTS "auto_post_logs_user_source_used_uidx"
+         ON "auto_post_logs" ("user_id", "source_video_id")
+       WHERE "source_video_id" IS NOT NULL
+         AND "status" IN ('posted', 'downloading', 'publishing')`,
+    );
+  } catch (err: any) {
+    console.log(`   skip auto-post no-repeat index: ${err?.message ?? "?"}`);
   }
 }
 
