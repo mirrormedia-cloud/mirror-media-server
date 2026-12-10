@@ -5,9 +5,19 @@ import { HttpStatus } from "../../shared/http/status";
 import { verifyPassword } from "../../shared/security/password";
 import { JWTHandler } from "../../shared/security/jwt";
 import bcrypt from "bcrypt";
-import { randomUUID, randomInt } from "crypto";
+import { randomUUID } from "crypto";
 import { FastifyRequest } from "fastify";
 import { ensureUserFolders } from "../../shared/utils/user-folders";
+
+/**
+ * OTP delivery (email/SMS) is not wired up yet, so every OTP is the same
+ * static code. Swap this for a random code + a real sender when delivery
+ * is ready (and keep VerifyOtpDto/ForgotPasswordVerifyOtpDto lengths in sync).
+ */
+const STATIC_OTP = "732006";
+function generate_otp(): string {
+    return STATIC_OTP;
+}
 
 function getClientFields(req: FastifyRequest) {
     const ci = req.clientInfo;
@@ -334,7 +344,7 @@ export async function register(req: FastifyRequest) {
                 }
                 const verification_id = randomUUID();
                 await AuthenticationOtp.destroy({ where: { email } });
-                const otp = randomInt(1000, 9999).toString();
+                const otp = generate_otp();
                 const expires_at = new Date(Date.now() + AuthenticationOtp.otp_expiry_seconds * 1000);
                 await AuthenticationOtp.create({ email, otp, verification_id, expires_at } as any);
                 console.log(`[OTP] Email verification pending ${otp} to ${email}`);
@@ -359,7 +369,7 @@ export async function register(req: FastifyRequest) {
             }
             // Refresh OTP so user can verify immediately from the popup
             await AuthenticationOtp.destroy({ where: { verification_id: pendingEmail.verification_id } });
-            const pendingOtp = randomInt(1000, 9999).toString();
+            const pendingOtp = generate_otp();
             const pendingExpiry = new Date(Date.now() + AuthenticationOtp.otp_expiry_seconds * 1000);
             await AuthenticationOtp.create({ email, otp: pendingOtp, verification_id: pendingEmail.verification_id, expires_at: pendingExpiry } as any);
             console.log(`[OTP] Pending resent ${pendingOtp} to ${email}`);
@@ -380,7 +390,7 @@ export async function register(req: FastifyRequest) {
 
         const password_hash = await bcrypt.hash(password, 10);
         const verification_id = randomUUID();
-        const otp = randomInt(1000, 9999).toString();
+        const otp = generate_otp();
         const expires_at = new Date(Date.now() + AuthenticationOtp.otp_expiry_seconds * 1000);
 
         await AuthenticationOtp.create({ email, otp, verification_id, expires_at } as any);
@@ -415,7 +425,7 @@ export async function resendOtp(req: FastifyRequest) {
 
         // Replace old OTP with a fresh one
         await AuthenticationOtp.destroy({ where: { verification_id } });
-        const otp = randomInt(1000, 9999).toString();
+        const otp = generate_otp();
         const expires_at = new Date(Date.now() + AuthenticationOtp.otp_expiry_seconds * 1000);
         await AuthenticationOtp.create({ email, otp, verification_id, expires_at } as any);
 
@@ -551,7 +561,7 @@ export async function forgotPasswordSendOtp(req: FastifyRequest) {
         await AuthenticationOtp.destroy({ where: { email } });
 
         const verification_id = randomUUID();
-        const otp = randomInt(1000, 9999).toString();
+        const otp = generate_otp();
         const expires_at = new Date(Date.now() + AuthenticationOtp.otp_expiry_seconds * 1000);
 
         await AuthenticationOtp.create({ email, otp, verification_id, expires_at } as any);
@@ -638,7 +648,7 @@ export async function forgotPasswordResendOtp(req: FastifyRequest) {
 
         await AuthenticationOtp.destroy({ where: { verification_id } });
 
-        const otp = randomInt(1000, 9999).toString();
+        const otp = generate_otp();
         const expires_at = new Date(Date.now() + AuthenticationOtp.otp_expiry_seconds * 1000);
         await AuthenticationOtp.create({ email: existing.email, otp, verification_id, expires_at } as any);
 
@@ -712,7 +722,7 @@ export async function login(req: FastifyRequest) {
                     return error(HttpStatus.TOO_MANY_REQUESTS, formatRetryMessage("Too many OTP requests", rl1.retry_after), undefined, { retry_after: rl1.retry_after });
                 }
                 await AuthenticationOtp.destroy({ where: { verification_id: pendingReg.verification_id } });
-                const otp = randomInt(1000, 9999).toString();
+                const otp = generate_otp();
                 const expires_at = new Date(Date.now() + AuthenticationOtp.otp_expiry_seconds * 1000);
                 await AuthenticationOtp.create({ email, otp, verification_id: pendingReg.verification_id, expires_at } as any);
                 console.log(`[OTP] Pending verification resent ${otp} to ${email}`);
@@ -735,7 +745,7 @@ export async function login(req: FastifyRequest) {
                 return error(HttpStatus.TOO_MANY_REQUESTS, formatRetryMessage("Too many OTP requests", rl2.retry_after), undefined, { retry_after: rl2.retry_after });
             }
             const verification_id = randomUUID();
-            const otp = randomInt(1000, 9999).toString();
+            const otp = generate_otp();
             const expires_at = new Date(Date.now() + AuthenticationOtp.otp_expiry_seconds * 1000);
             await AuthenticationOtp.create({ email: user.email, otp, verification_id, expires_at } as any);
             console.log(`[OTP] Email verification ${otp} sent to ${email}`);
@@ -755,7 +765,7 @@ export async function login(req: FastifyRequest) {
                 return error(HttpStatus.TOO_MANY_REQUESTS, formatRetryMessage("Too many OTP requests", rl3.retry_after), undefined, { retry_after: rl3.retry_after });
             }
             const verification_id = randomUUID();
-            const otp = randomInt(1000, 9999).toString();
+            const otp = generate_otp();
             const expires_at = new Date(Date.now() + AuthenticationOtp.otp_expiry_seconds * 1000);
             await AuthenticationOtp.create({ email: user.email, otp, verification_id, expires_at } as any);
             console.log(`[OTP] 2FA code ${otp} sent to ${email}`);

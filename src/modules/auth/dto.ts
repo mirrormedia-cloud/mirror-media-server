@@ -35,7 +35,7 @@ export const ManualRegisterDto = z.object({
 
 export const VerifyOtpDto = z.object({
     verification_id: z.string().uuid(),
-    otp: z.string().length(4),
+    otp: z.string().length(6),
     platform: z.enum(["web", "app"]).default("web"),
     app_type: z.enum(["android", "ios", "other"]).optional(),
 });
@@ -54,7 +54,7 @@ export const ForgotPasswordSendLinkDto = z.object({
 
 export const ForgotPasswordVerifyOtpDto = z.object({
     verification_id: z.string().uuid(),
-    otp: z.string().length(4),
+    otp: z.string().length(6),
 });
 
 export const ForgotPasswordResendOtpDto = z.object({
