@@ -34,6 +34,7 @@ import fs from "fs";
 import path from "path";
 import os from "os";
 import crypto from "crypto";
+import axios from "axios";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { GoogleAIFileManager } from "@google/generative-ai/server";
 
@@ -106,6 +107,55 @@ function delete_quietly(p: string) {
     try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch { /* ignore */ }
 }
 
+/**
+ * Upload a file to the Gemini File API by STREAMING it from disk.
+ *
+ * Replaces `GoogleAIFileManager.uploadFile`, which does
+ * `fs.readFileSync(path)` and then copies the bytes into a multipart Blob —
+ * a 200 MB video costs ~400 MB of RAM and OOM-kills small Render instances.
+ * Here we use the resumable protocol: one tiny "start" call, then a single
+ * "upload, finalize" PUT whose body is a read stream with a known
+ * Content-Length, so memory stays flat regardless of file size.
+ */
+async function stream_upload_to_gemini(
+    api_key: string,
+    file_path: string,
+    mime_type: string,
+    display_name: string,
+): Promise<{ name: string; uri: string; state: string }> {
+    const size = fs.statSync(file_path).size;
+    const start = await axios.post(
+        "https://generativelanguage.googleapis.com/upload/v1beta/files",
+        { file: { display_name } },
+        {
+            headers: {
+                "x-goog-api-key": api_key,
+                "X-Goog-Upload-Protocol": "resumable",
+                "X-Goog-Upload-Command": "start",
+                "X-Goog-Upload-Header-Content-Length": String(size),
+                "X-Goog-Upload-Header-Content-Type": mime_type,
+                "Content-Type": "application/json",
+            },
+        },
+    );
+    const upload_url = start.headers["x-goog-upload-url"] as string | undefined;
+    if (!upload_url) throw new Error("Gemini upload: start phase returned no upload URL");
+
+    const res = await axios.post(upload_url, fs.createReadStream(file_path), {
+        headers: {
+            "Content-Length": String(size),
+            "X-Goog-Upload-Offset": "0",
+            "X-Goog-Upload-Command": "upload, finalize",
+        },
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity,
+        timeout: 0,
+    });
+    const file = res.data?.file;
+    if (!file?.name || !file?.uri) throw new Error("Gemini upload returned no file name/uri");
+    return { name: file.name, uri: file.uri, state: file.state ?? "PROCESSING" };
+}
+
 // ── 1. The main callable: file_path + platform → MediaDetails ──────────
 
 export async function get_media_details_from_file(input: AnalyzeFileInput): Promise<MediaDetails> {
@@ -127,16 +177,18 @@ export async function get_media_details_from_file(input: AnalyzeFileInput): Prom
     try {
         // Upload to Gemini File API.
         dlog("upload_start", { mime_type });
-        const upload = await file_manager.uploadFile(file_path, {
-            mimeType: mime_type,
-            displayName: path.basename(file_path),
-        });
-        gemini_file_name = upload.file.name;
-        const file_uri = upload.file.uri;
+        const uploaded = await stream_upload_to_gemini(
+            process.env.GEMINI_API_KEY,
+            file_path,
+            mime_type,
+            path.basename(file_path),
+        );
+        gemini_file_name = uploaded.name;
+        const file_uri = uploaded.uri;
         dlog("upload_done", { gemini_file_name });
 
         // Poll until ACTIVE.
-        let state = upload.file.state as string;
+        let state = uploaded.state;
         for (let i = 0; i < MAX_STATE_ATTEMPTS && state !== "ACTIVE"; i += 1) {
             await new Promise(r => setTimeout(r, STATE_POLL_MS));
             const f = await file_manager.getFile(gemini_file_name);
